@@ -24,6 +24,10 @@
  *           in the horizontal blank, which is all outside of the display's
  *           range, goes back to 0 at its end, counts only in it, or from the
  *           first one on (ps1-tests, timers)
+ *   target  a timer that goes back to 0 from its target takes two clocks
+ *           for that, by the processor's clock, and none by an eighth of it;
+ *           the target can be read, and then 0 for two clocks (ps1-tests,
+ *           timers)
  *   registers
  *           bits that the interrupt mask and SIO's mode do not have, one
  *           CD-ROM register in every byte of a wide read, and the block
@@ -315,6 +319,58 @@ static void count_timer0(void)
    mark_end(96);
 }
 
+/* Timer 2 to a target of 998 by the processor's clock, for rounds of 1000,
+ * and of 100 by an eighth of it, with timer 0 beside it: both, twice each,
+ * at OUT_AT. Then with one of 10 what it reads a clock later each time */
+static void count_target(void)
+{
+   unsigned i, loop;
+   li(A2, 0x80000000u + OUT_AT);
+   for (i = 0; i < 2; i++)
+   {
+      li(T0, i ? 100 : 998);
+      SW(T0, 0x1128, S0);
+      li(T0, i ? 0x208 : 0x008);
+      li(T1, 0xFFFF);
+      SW(T1, 0x1108, S0);
+      SW(ZERO, 0x1104, S0);
+      SW(T0, 0x1124, S0);
+      LW(A0, 0x1100, S0);
+      LW(A1, 0x1120, S0);
+      SW(A0, (int)i * 16, A2);
+      SW(A1, (int)i * 16 + 4, A2);
+      li(T0, 10000);
+      loop = at;
+      ADDIU(T0, T0, -1);
+      BNE(T0, ZERO, loop);
+      NOP();
+      LW(A0, 0x1100, S0);
+      LW(A1, 0x1120, S0);
+      SW(A0, (int)i * 16 + 8, A2);
+      SW(A1, (int)i * 16 + 12, A2);
+   }
+   li(T0, 10);
+   SW(T0, 0x1128, S0);
+   li(T0, 0x008);
+   SW(T0, 0x1124, S0);
+   li(A0, 2);                                /* (once to have it cached) */
+   loop = at;
+   for (i = 0; i < 16; i++)
+   {
+      unsigned k;
+      SW(T0, 0x1124, S0);
+      for (k = 0; k < i; k++)
+         NOP();
+      LW(T1, 0x1120, S0);
+      NOP();
+      SW(T1, 32 + (int)i * 4, A2);
+   }
+   ADDIU(A0, A0, -1);
+   BNE(A0, ZERO, loop);
+   NOP();
+   mark_end(96);
+}
+
 static void read_registers(void)
 {
    li(A2, 0x80000000u + OUT_AT);
@@ -532,6 +588,11 @@ static void build(const char *name)
       count_timer0();
       return;
    }
+   if (!strcmp(name, "target"))
+   {
+      count_target();
+      return;
+   }
    if (!strcmp(name, "registers"))
    {
       read_registers();
@@ -719,7 +780,7 @@ int main(int argc, char **argv)
 
    if (argc < 3)
    {
-      fprintf(stderr, "usage: %s <core> <vblank|last|last-field|last-pal|pal|fifo|mdec|dots|skip|timer2|timer0|registers|stack|stack-offset>\n",
+      fprintf(stderr, "usage: %s <core> <vblank|last|last-field|last-pal|pal|fifo|mdec|dots|skip|timer2|timer0|target|registers|stack|stack-offset>\n",
             argv[0]);
       return 2;
    }
@@ -893,6 +954,45 @@ int main(int argc, char **argv)
          }
       }
       printf("ok   homebrew timer0: goes by the horizontal blank\n");
+      return 0;
+   }
+   if (!strcmp(name, "target"))
+   {
+      const int32_t a = (int32_t)(rd32(ram + OUT_AT + 8) - rd32(ram + OUT_AT) + rd32(ram + OUT_AT + 4)) & 0xFFFF;
+      const int32_t b = (int32_t)(rd32(ram + OUT_AT + 24) - rd32(ram + OUT_AT + 16)) & 0xFFFF;
+      const int32_t a_at = (int32_t)(rd32(ram + OUT_AT + 12) & 0xFFFF);
+      const int32_t b_at = (int32_t)(rd32(ram + OUT_AT + 28) & 0xFFFF);
+      if (rd32(ram + OUT_AT + 96) != 0x600DDA7Au)
+      {
+         printf("FAIL homebrew target: the program did not end\n");
+         return 1;
+      }
+      if (abs(a % 1000 - a_at) > 8 || abs(b / 8 % 100 - b_at) > 2)
+      {
+         printf("FAIL homebrew target: after %d clocks it is at %d, and after"
+               " %d at %d\n", (int)a, (int)a_at, (int)b, (int)b_at);
+         return 1;
+      }
+      for (n = 1; n < 16; n++)
+      {
+         const unsigned was = (unsigned)rd32(ram + OUT_AT + 28 + n * 4) & 0xFFFF;
+         const unsigned got = (unsigned)rd32(ram + OUT_AT + 32 + n * 4) & 0xFFFF;
+         if (was == 0 ? got > 1 : was == 10 ? got != 0 : got != was + 1)
+            break;
+         if (was == 10 && n < 14
+               && ((rd32(ram + OUT_AT + 36 + n * 4) & 0xFFFF) != 0
+                  || (rd32(ram + OUT_AT + 40 + n * 4) & 0xFFFF) != 1))
+            break;
+      }
+      if (n < 16)
+      {
+         printf("FAIL homebrew target: of 10, it is at");
+         for (n = 0; n < 16; n++)
+            printf(" %u", (unsigned)rd32(ram + OUT_AT + 32 + n * 4) & 0xFFFF);
+         printf("\n");
+         return 1;
+      }
+      printf("ok   homebrew target: two clocks more a round\n");
       return 0;
    }
    if (!strcmp(name, "registers"))

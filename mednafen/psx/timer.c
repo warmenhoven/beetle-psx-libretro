@@ -69,13 +69,10 @@
         Cleared on writes to the mode/status register, on writes to the count register, and apparently automatically when the counter
         increments if (Mode & 0x40) [Note: If target mode is enabled, and target is 0, IRQ done flag won't be automatically reset]
 
- There seems to be a brief period(edge condition?) where, if target match reset mode is enabled, you can (sometimes?) read the target value in the count
- register before it's reset to 0.  Currently not emulated; I doubt any games rely on this, but who knows.  Maybe a PSX equivalent
- of the PC Engine "Battle Royale"? ;)
-
- A timer is somewhat unreliable when target match reset mode is enabled and the 33MHz clock is used.  Average 2.4 counts seem to be
- skipped for that timer every target match reset, but oddly subtracting only 2 from the desired target match value seems to effectively
- negate the loss...wonder if my test program is faulty in some way.  Currently not emulated.
+ When target match reset mode is enabled and the 33MHz clock is used, going back to 0 takes two counts of its own: a round is of
+ Target + 2, in which the target is there for one and 0 for two (ps1-tests, timers, which reads each value up to a target of 10 as
+ often as the others and 0 twice as often; an earlier test here came to subtracting 2 from the target too).  With a slower clock
+ that is over before the next count.
 
  Counters using GPU clock sources(hretrace,dot clock) reportedly will with a low probability return wrong count values on an actual PS1,
  so keep this in mind when writing test programs(IE keep reading the count value until two consecutive reads return the same value).
@@ -89,10 +86,6 @@
 */
 
 /*
- Dec. 26, 2011 Note
-   Due to problems I've had with my GPU timing test program, timer2 appears to be unreliable(clocks are skipped?) when target mode is enabled and the full
-   33MHz clock is used(rather than 33MHz / 8).  TODO: Investigate further and confirm(or not).
-
  Jan. 15, 2013 Note:
    Counters using GPU clock sources(hretrace,dot clock) reportedly will with a low probability return wrong count values on an actual PS1, so keep this in mind
    when writing test programs(IE keep reading the count value until two consecutive reads return the same value).
@@ -111,6 +104,7 @@ typedef struct
    uint32_t Target;   /* Counter target */
 
    uint32_t Div8Counter;
+   uint32_t Resetting;  /* 2 while it is at the target, and 1 in the clock after: then it is at 0. Counter is 0 in both. */
 
    bool IRQDone;
    int32_t DoZeCounting;
@@ -126,6 +120,13 @@ extern int32_t EventCycles;
 
 /* Whether timer 2's mode stops it: sync modes 0 and 3 do */
 #define TIMER2_STOPPED(mode) (((mode) & 0x7) == 0x1 || ((mode) & 0x7) == 0x7)
+
+/* Whether going back to 0 from the target takes clocks of the timer's own */
+static INLINE bool SlowReset(unsigned i)
+{
+   return (Timers[i].Mode & 0x008) && Timers[i].Target
+      && !(Timers[i].Mode & (i == 2 ? 0x200 : 0x100));
+}
 
 /* How long until a timer the CPU's clock counts makes an interrupt */
 static int32_t NextInterrupt(void)
@@ -157,7 +158,7 @@ static int32_t NextInterrupt(void)
 
       {
          const uint32_t target      = ((Timers[i].Mode & 0x18) && (Timers[i].Counter < Timers[i].Target)) ? Timers[i].Target : 0x10000;
-         const uint32_t count_delta = target - Timers[i].Counter;
+         const uint32_t count_delta = target - Timers[i].Counter + Timers[i].Resetting;
          uint32_t tmp_clocks;
 
          if((i == 0x2) && (Timers[i].Mode & 0x200))
@@ -214,12 +215,20 @@ static bool MDFN_FASTCALL TimerMatch(unsigned i)
 
    Timers[i].Mode |= 0x0800;
 
-   if(Timers[i].Mode & 0x008)
+   if(SlowReset(i))
+   {
+      const uint32_t past = (Timers[i].Counter - Timers[i].Target)
+         % (Timers[i].Target + 2);
+
+      Timers[i].Resetting = past < 2 ? 2 - past : 0;
+      Timers[i].Counter   = past < 2 ? 0 : past - 2;
+   }
+   else if(Timers[i].Mode & 0x008)
       Timers[i].Counter %= 1 < Timers[i].Target ? Timers[i].Target : 1;
 
    if((Timers[i].Mode & 0x10) && !Timers[i].IRQDone)
    {
-      if(Timers[i].Counter == 0 || Timers[i].Counter == Timers[i].Target)
+      if(SlowReset(i) ? Timers[i].Resetting == 2 : Timers[i].Counter == 0 || Timers[i].Counter == Timers[i].Target)
          irq_exact = true;
 
       TimerInterrupt(i);
@@ -292,6 +301,13 @@ static void MDFN_FASTCALL CountTimer(int i, uint32_t clocks)
 static INLINE void ClockTimer(int i, uint32_t clocks)
 {
    uint32_t before, now;
+   uint32_t gone = 0;       /* of the clocks, on its way from the target to 0 */
+
+   if(Timers[i].Resetting)
+   {
+      gone                 = clocks < Timers[i].Resetting ? clocks : Timers[i].Resetting;
+      Timers[i].Resetting -= gone;
+   }
 
    if(Timers[i].DoZeCounting <= 0)
       clocks = 0;
@@ -308,6 +324,8 @@ static INLINE void ClockTimer(int i, uint32_t clocks)
       if(TIMER2_STOPPED(Timers[i].Mode))
          clocks = 0;
    }
+
+   clocks -= gone < clocks ? gone : clocks;
 
    /* Mostly it only counts: nothing is reached on the way */
    before = Timers[i].Counter;
@@ -326,7 +344,8 @@ static INLINE void ClockTimer(int i, uint32_t clocks)
 
 static void ResetBySync(unsigned i)
 {
-   Timers[i].Counter = 0;
+   Timers[i].Counter   = 0;
+   Timers[i].Resetting = 0;
    if(Timers[i].Counter == Timers[i].Target)
       TimerMatch(i);
 }
@@ -530,6 +549,7 @@ void MDFN_FASTCALL TIMER_Write(const int32_t timestamp, uint32_t A, uint16_t V)
                 if((Timers[which].Mode & 0x008) && !(Timers[which].Counter | Timers[which].Target))
                    break;
                 Timers[which].Counter = V & 0xFFFF;
+                Timers[which].Resetting = 0;
                 break;
 
       case 0x4: if(which == 0)
@@ -547,6 +567,7 @@ void MDFN_FASTCALL TIMER_Write(const int32_t timestamp, uint32_t A, uint16_t V)
                 }
                 Timers[which].IRQDone = false;
                 Timers[which].Counter = 0;
+                Timers[which].Resetting = 0;
 
                 CalcCountingStart(which); /* Call after setting .Mode */
                 break;
@@ -589,12 +610,12 @@ uint16_t MDFN_FASTCALL TIMER_Read(const int32_t timestamp, uint32_t A)
 
    switch(A & 0xC)
    {
-      case 0x0: ret = Timers[which].Counter;
+      case 0x0: ret = Timers[which].Resetting == 2 ? Timers[which].Target : Timers[which].Counter;
                         break;
 
       case 0x4: ret = Timers[which].Mode;
                 Timers[which].Mode &= ~0x1000;
-                if(Timers[which].Counter != Timers[which].Target)
+                if(Timers[which].Counter != Timers[which].Target && Timers[which].Resetting != 2)
                    Timers[which].Mode &= ~0x0800;
                  break;
 
@@ -634,7 +655,8 @@ int TIMER_StateAction(void *sm, const unsigned load, const bool data_only)
       SFVARN(Timers[n].Target, #n "Target"),       \
       SFVARN(Timers[n].Div8Counter, #n "Div8Counter"),   \
       SFVARN_BOOL(Timers[n].IRQDone, #n "IRQDone"),     \
-      SFVARN(Timers[n].DoZeCounting, #n "DoZeCounting")
+      SFVARN(Timers[n].DoZeCounting, #n "DoZeCounting"), \
+      SFVARN(Timers[n].Resetting, #n "Resetting")
       SFTIMER(0),
       SFTIMER(1),
       SFTIMER(2),
@@ -646,6 +668,11 @@ int TIMER_StateAction(void *sm, const unsigned load, const bool data_only)
 
       SFEND
    };
+
+   /* (states from before it was kept do not have it) */
+   if(load)
+      Timers[0].Resetting = Timers[1].Resetting = Timers[2].Resetting = 0;
+
    ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "TIMER");
 
    if(load)
@@ -653,6 +680,8 @@ int TIMER_StateAction(void *sm, const unsigned load, const bool data_only)
       unsigned n;
       for(n = 0; n < 3; n++)
       {
+         if(Timers[n].Resetting > 2)
+            Timers[n].Resetting = 0;
          Timers[n].Counter &= 0xFFFF;
          Timers[n].Target &= 0xFFFF;
          Timers[n].Div8Counter &= 0x7;
